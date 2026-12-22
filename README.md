@@ -25,7 +25,7 @@ npx ado-server-mcp
 ## Requirements
 
 - Node.js 20+
-- Personal Access Token (PAT) for your Azure DevOps Server instance
+- Personal Access Token (PAT) for your Azure DevOps Server instance, supplied through an environment variable or (on Windows) Windows Credential Manager
 
 ## Configuration
 
@@ -35,6 +35,18 @@ Set these environment variables before running:
 - ADO_PAT: PAT with required permissions for the operations you want (or ADO_MCP_AUTH_TOKEN / PERSONAL_ACCESS_TOKEN)
 - ADO_API_VERSION (optional): defaults to 7.0
 - ADO_DOMAINS (optional): comma-separated domains to load, defaults to all
+
+On Windows, you can store the PAT in Windows Credential Manager instead of adding it
+to your MCP client's environment settings:
+
+```
+ado-server-mcp-credential set https://tfs.example.com/tfs/DefaultCollection/
+```
+
+Enter the PAT at the hidden prompt. The server looks up a saved PAT by collection URL
+when none of the PAT environment variables are set. Trailing slashes are ignored.
+Environment variables take precedence if configured. Remove a saved PAT with
+`ado-server-mcp-credential delete <collection-url>`.
 
 Example:
 

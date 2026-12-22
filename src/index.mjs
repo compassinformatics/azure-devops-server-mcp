@@ -3,12 +3,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { getPersonalAccessTokenHandler, WebApi } from 'azure-devops-node-api';
 import { z } from 'zod';
+import { getStoredPat } from './credential-store.mjs';
 import { DomainsManager } from './upstream/shared/domains.js';
 import { configureAllTools } from './upstream/tools.js';
 
 const serverUrl = normalizeServerUrl(process.env.ADO_SERVER_URL);
-const pat =
-  process.env.ADO_PAT || process.env.ADO_MCP_AUTH_TOKEN || process.env.PERSONAL_ACCESS_TOKEN;
+const pat = await resolvePat(serverUrl);
 const apiVersion = process.env.ADO_API_VERSION || '7.0';
 const domainsInput = parseDomainsInput(process.env.ADO_DOMAINS);
 const defaultTop = 50;
@@ -21,7 +21,7 @@ if (!serverUrl) {
 
 if (!pat) {
   throw new Error(
-    'Missing ADO_PAT (or ADO_MCP_AUTH_TOKEN/PERSONAL_ACCESS_TOKEN) environment variable.',
+    'No PAT configured. Set ADO_PAT (or ADO_MCP_AUTH_TOKEN/PERSONAL_ACCESS_TOKEN), or store one with ado-server-mcp-credential on Windows.',
   );
 }
 
@@ -234,6 +234,22 @@ function normalizeServerUrl(raw) {
     return '';
   }
   return raw.endsWith('/') ? raw : `${raw}/`;
+}
+
+async function resolvePat(collectionUrl) {
+  const environmentPat =
+    process.env.ADO_PAT ||
+    process.env.ADO_MCP_AUTH_TOKEN ||
+    process.env.PERSONAL_ACCESS_TOKEN;
+  if (environmentPat) {
+    return environmentPat;
+  }
+
+  if (process.platform === 'win32' && collectionUrl) {
+    return (await getStoredPat(collectionUrl)) || '';
+  }
+
+  return '';
 }
 
 function parseDomainsInput(value) {
