@@ -1,23 +1,40 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-import * as fs from "fs";
+import { constants, open, realpath } from "fs/promises";
 import * as path from "path";
+import { Readable } from "stream";
 import { WorkItemExpand } from "azure-devops-node-api/interfaces/WorkItemTrackingInterfaces.js";
 import { QueryExpand } from "azure-devops-node-api/interfaces/WorkItemTrackingInterfaces.js";
 import { z } from "zod";
 import { batchApiVersion, markdownCommentsApiVersion, getEnumKeys, safeEnumConvert, encodeFormattedValue } from "../utils.js";
 import { elicitProject, elicitTeam } from "../shared/elicitations.js";
 import { createExternalContentResponse } from "../shared/content-safety.js";
+import { dateInputSchema } from "../shared/tool-schemas.js";
 import { getUserIdentityFromEmail } from "./auth.js";
 const WORKITEM_TOOLS = {
     wit_work_item: "wit_work_item",
     wit_query: "wit_query",
     wit_backlog: "wit_backlog",
     wit_work_item_attachment: "wit_work_item_attachment",
+    wit_work_item_attachment_upload: "wit_work_item_attachment_upload",
+    wit_work_item_attachment_link: "wit_work_item_attachment_link",
     wit_work_item_write: "wit_work_item_write",
     wit_work_item_comment_write: "wit_work_item_comment_write",
     wit_work_item_link_write: "wit_work_item_link_write",
 };
+const jsonPatchValueSchema = z.lazy(() => z.union([z.string(), z.number().finite(), z.boolean(), z.null(), z.array(jsonPatchValueSchema), z.record(z.string(), jsonPatchValueSchema)]));
+const readConsistencyHandler = {
+    prepareRequest(options) {
+        options.headers = { ...options.headers, "X-VSS-ReadConsistencyLevel": "Eventual" };
+    },
+    canHandleAuthentication: () => false,
+    async handleAuthentication() {
+        throw new Error("The read-consistency handler does not handle authentication.");
+    },
+};
+function getReadReplicaWorkItemTrackingApi(connection) {
+    return connection.getWorkItemTrackingApi(undefined, [connection.authHandler, readConsistencyHandler]);
+}
 function getLinkTypeFromName(name) {
     switch (name.toLowerCase()) {
         case "parent":
@@ -68,10 +85,8 @@ function escapeHtml(value) {
     };
     return value.replace(/[&<>"']/g, (character) => entities[character]);
 }
-async function resolveCommentMentions(text, format, tokenProvider, connectionProvider, userAgentProvider) {
+async function prepareCommentText(text, format, tokenProvider, connectionProvider, userAgentProvider) {
     const emailMatches = [...text.matchAll(/@<([^<>\s]+@[^<>\s]+)>/g)];
-    if (emailMatches.length === 0)
-        return text;
     const identities = new Map();
     for (const email of new Set(emailMatches.map((match) => match[1]))) {
         try {
@@ -81,55 +96,63 @@ async function resolveCommentMentions(text, format, tokenProvider, connectionPro
             // Leave mentions unchanged when their identities cannot be resolved.
         }
     }
-    return text.replace(/@<([^<>\s]+@[^<>\s]+)>/g, (mention, email) => {
+    // Encode Markdown transport text once, preserving mention tokens for Azure DevOps.
+    // Encoding ampersands also preserves intentional entity text after one decode.
+    const markdown = format === "Markdown" || format === undefined;
+    return text.replace(/@<([^<>\s]+@[^<>\s]+)>|@<([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})>|[&<>]/gi, (mention, email, id) => {
+        if (id)
+            return mention;
+        if (!email)
+            return markdown ? escapeHtml(mention) : mention;
         const identity = identities.get(email);
         if (!identity)
             return escapeHtml(mention);
-        return format === "Markdown" || format === undefined ? `@<${identity.id}>` : `<a href="#" data-vss-mention="version:2.0,${identity.id}">@${escapeHtml(identity.displayName)}</a>`;
+        return markdown ? `@<${identity.id}>` : `<a href="#" data-vss-mention="version:2.0,${identity.id}">@${escapeHtml(identity.displayName)}</a>`;
     });
 }
 function configureWorkItemTools(server, tokenProvider, connectionProvider, userAgentProvider) {
     // --- wit_work_item ----------------------------------------------------------
-    server.tool(WORKITEM_TOOLS.wit_work_item, "Retrieve work item data for a project. Use the action parameter to specify the operation.", {
+    const witWorkItemTool = server.tool(WORKITEM_TOOLS.wit_work_item, "Retrieve work item data. Use the action parameter to specify the operation.", {
         action: z
-            .enum(["get", "get_batch", "list_comments", "my", "list_revisions", "list_for_iteration", "get_type"])
-            .describe("The action to perform. Options: get (get a single work item by ID), get_batch (get multiple work items by IDs), list_comments (list comments on a work item), my (get work items relevant to the authenticated user), list_revisions (list revisions of a work item), list_for_iteration (list work items for a team iteration), get_type (get metadata for a work item type)."),
-        project: z.string().optional().describe("The name or ID of the Azure DevOps project. Reuse from prior context if already known. If not provided, a project selection prompt will be shown."),
+            .enum(["get", "get_batch", "list_comments", "my", "list_revisions", "list_for_iteration", "list_for_artifact", "get_type"])
+            .describe("The action to perform. Options: get (get a single work item by ID), get_batch (get multiple work items by IDs), list_comments (list comments on a work item), my (get work items relevant to the authenticated user), list_revisions (list revisions of a work item), list_for_iteration (list work items for a team iteration), list_for_artifact (find work items linked to artifact URIs), get_type (get metadata for a work item type)."),
+        project: z
+            .string()
+            .optional()
+            .describe("The name or ID of the Azure DevOps project. Optional for get; when omitted, the work item is retrieved at organization scope. For other actions, a project selection prompt will be shown if omitted."),
         id: z.coerce.number().min(1).optional().describe("Work item ID. Required for: get."),
         ids: z.array(z.coerce.number().min(1)).optional().describe("Work item IDs. Required for: get_batch."),
+        artifactUris: z.array(z.string().min(1)).min(1).optional().describe("Complete VSTFS artifact URIs to find linked work items for. Required for: list_for_artifact."),
         workItemId: z.coerce.number().min(1).optional().describe("Work item ID. Required for: list_comments, list_revisions."),
-        fields: z.array(z.string()).optional().describe("Field names to include in the response. Used for: get, get_batch. For get, cannot be combined with expand."),
-        asOf: z.coerce.date().optional().describe("Retrieve the work item as of a specific date. Used for: get."),
+        fields: z.array(z.string()).optional().describe("Field names to include in the response. Used for: get, get_batch, list_for_artifact. For get, cannot be combined with expand."),
+        asOf: dateInputSchema.optional().describe("Retrieve the work item as of a specific date. Used for: get."),
         expand: z
             .enum(getEnumKeys(WorkItemExpand))
             .optional()
             .describe("Expand options (None, Fields, Relations, Links, All). Used for: get, list_revisions. For get, cannot be combined with fields."),
         top: z.coerce.number().optional().describe("Maximum number of results to return. Used for: list_comments, my, list_revisions. Defaults vary by action."),
+        continuationToken: z.string().optional().describe("Token for continuing paged results. Used for: list_comments."),
         includeCompleted: z.boolean().optional().default(false).describe("Include completed work items. Used for: my. Defaults to false."),
         type: z.enum(["assignedtome", "myactivity"]).optional().describe("Type of work items to retrieve. Used for: my. Defaults to 'assignedtome'."),
         skip: z.coerce.number().optional().describe("Number of results to skip for pagination. Used for: list_revisions."),
         team: z.string().optional().describe("Team name or ID. Used for: list_for_iteration."),
         iterationId: z.string().optional().describe("Iteration ID. Required for: list_for_iteration."),
         workItemType: z.string().optional().describe("Work item type name. Required for: get_type."),
-    }, async ({ action, project, id, ids, workItemId, fields, asOf, expand, top, includeCompleted, type, skip, team, iterationId, workItemType }) => {
+    }, async ({ action, project, id, ids, artifactUris, workItemId, fields, asOf, expand, top, continuationToken, includeCompleted, type, skip, team, iterationId, workItemType }) => {
         try {
             const connection = await connectionProvider();
             let resolvedProject = project;
             if (action === "get") {
                 if (!id)
                     return { content: [{ type: "text", text: "id is required for get" }], isError: true };
-                if (!resolvedProject) {
-                    const result = await elicitProject(server, connection, "Select the Azure DevOps project to retrieve the work item from.");
-                    if ("response" in result)
-                        return result.response;
-                    resolvedProject = result.resolved;
-                }
-                let effectiveExpand = expand;
-                if (fields && fields.length > 0 && effectiveExpand != null) {
-                    effectiveExpand = "none";
+                if (fields && fields.length > 0 && expand != null && expand.toLowerCase() !== "none") {
+                    return {
+                        content: [{ type: "text", text: "`fields` and `expand` cannot be combined for get; remove one" }],
+                        isError: true,
+                    };
                 }
                 const workItemApi = await connection.getWorkItemTrackingApi();
-                const workItem = await workItemApi.getWorkItem(id, fields, asOf, effectiveExpand, resolvedProject);
+                const workItem = await workItemApi.getWorkItem(id, fields, asOf, expand, resolvedProject);
                 return { content: [{ type: "text", text: JSON.stringify(workItem, null, 2) }] };
             }
             if (action === "get_batch") {
@@ -170,6 +193,40 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
                 }
                 return { content: [{ type: "text", text: JSON.stringify(workitems, null, 2) }] };
             }
+            if (action === "list_for_artifact") {
+                if (!artifactUris || artifactUris.length === 0) {
+                    return { content: [{ type: "text", text: "artifactUris is required for list_for_artifact" }], isError: true };
+                }
+                if (!resolvedProject) {
+                    const result = await elicitProject(server, connection, "Select the Azure DevOps project to find work items linked to artifacts.");
+                    if ("response" in result)
+                        return result.response;
+                    resolvedProject = result.resolved;
+                }
+                const workItemApi = await connection.getWorkItemTrackingApi();
+                const queryResult = await workItemApi.queryWorkItemsForArtifactUris({ artifactUris }, resolvedProject);
+                const artifactResults = queryResult.artifactUrisQueryResult ?? {};
+                if (!fields || fields.length === 0) {
+                    return { content: [{ type: "text", text: JSON.stringify(queryResult, null, 2) }] };
+                }
+                const ids = [...new Set(Object.values(artifactResults).flatMap((references) => references.flatMap((reference) => (reference.id === undefined ? [] : [reference.id]))))];
+                if (ids.length === 0) {
+                    return { content: [{ type: "text", text: JSON.stringify(queryResult, null, 2) }] };
+                }
+                const workItems = await workItemApi.getWorkItemsBatch({ ids, fields }, resolvedProject);
+                const workItemsById = new Map();
+                workItems?.forEach((workItem) => {
+                    if (workItem.id !== undefined)
+                        workItemsById.set(workItem.id, workItem);
+                });
+                const hydratedResults = Object.fromEntries(Object.entries(artifactResults).map(([artifactUri, references]) => [
+                    artifactUri,
+                    references.map((reference) => (reference.id === undefined ? reference : (workItemsById.get(reference.id) ?? reference))),
+                ]));
+                return {
+                    content: [{ type: "text", text: JSON.stringify({ ...queryResult, artifactUrisQueryResult: hydratedResults }, null, 2) }],
+                };
+            }
             if (action === "list_comments") {
                 if (!workItemId)
                     return { content: [{ type: "text", text: "workItemId is required for list_comments" }], isError: true };
@@ -180,7 +237,7 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
                     resolvedProject = result.resolved;
                 }
                 const workItemApi = await connection.getWorkItemTrackingApi();
-                const comments = await workItemApi.getComments(resolvedProject, workItemId, top ?? 50);
+                const comments = await workItemApi.getComments(resolvedProject, workItemId, top ?? 50, continuationToken);
                 return { content: [{ type: "text", text: JSON.stringify(comments, null, 2) }] };
             }
             if (action === "my") {
@@ -266,13 +323,15 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
                 my: `Error retrieving work items: ${errorMessage}`,
                 list_revisions: `Error listing work item revisions: ${errorMessage}`,
                 list_for_iteration: `Error retrieving work items for iteration: ${errorMessage}`,
+                list_for_artifact: `Error retrieving work items for artifact URIs: ${errorMessage}`,
                 get_type: `Error retrieving work item type: ${errorMessage}`,
             };
             return { content: [{ type: "text", text: msgs[action] ?? `Error: ${errorMessage}` }], isError: true };
         }
     });
+    witWorkItemTool.update({ title: "Get work items" });
     // --- wit_query --------------------------------------------------------------
-    server.tool(WORKITEM_TOOLS.wit_query, "Retrieve work item query data for a project. Use the action parameter to specify the operation.", {
+    const witQueryTool = server.tool(WORKITEM_TOOLS.wit_query, "Retrieve work item query data for a project. Use the action parameter to specify the operation.", {
         action: z
             .enum(["get", "get_results", "wiql"])
             .describe("The action to perform. Options: get (get a query by ID or path), get_results (run a saved query and return results), wiql (execute an ad-hoc WIQL query)."),
@@ -289,7 +348,10 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
         team: z.string().optional().describe("Team name or ID. Used for: get_results, wiql."),
         timePrecision: z.boolean().optional().describe("Include time precision in date fields. Used for: get_results, wiql."),
         top: z.coerce.number().default(50).describe("Maximum number of results to return. Used for: get_results, wiql. Defaults to 50."),
-        responseType: z.enum(["full", "ids"]).default("full").describe("Response type: 'full' returns complete results (default), 'ids' returns only work item IDs. Used for: get_results."),
+        responseType: z
+            .enum(["full", "ids"])
+            .default("full")
+            .describe("Response type: 'full' returns complete results (default). 'ids' returns only work item IDs and supports flat queries only; any other query type is not supported. Used for: get_results."),
         wiql: z.string().max(32768).optional().describe('The WIQL query string to execute. Required for: wiql. Example: "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project".'),
     }, async ({ action, project, query, expand, depth, includeDeleted, useIsoDateFormat, id, team, timePrecision, top, responseType, wiql }) => {
         try {
@@ -311,7 +373,7 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
             if (action === "get_results") {
                 if (!id)
                     return { content: [{ type: "text", text: "id is required for get_results" }], isError: true };
-                const workItemApi = await connection.getWorkItemTrackingApi();
+                const workItemApi = await getReadReplicaWorkItemTrackingApi(connection);
                 const teamContext = { project: resolvedProject, team };
                 const queryResult = await workItemApi.queryById(id, teamContext, timePrecision, top);
                 if (responseType === "ids") {
@@ -323,9 +385,17 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
             if (action === "wiql") {
                 if (!wiql)
                     return { content: [{ type: "text", text: "wiql is required for wiql" }], isError: true };
-                const workItemApi = await connection.getWorkItemTrackingApi();
+                const workItemApi = await getReadReplicaWorkItemTrackingApi(connection);
                 const teamContext = { project: resolvedProject, team };
                 const queryResult = await workItemApi.queryByWiql({ query: wiql }, teamContext, timePrecision, top);
+                const resultCount = queryResult?.workItems !== undefined ? queryResult.workItems.length : (queryResult?.workItemRelations?.length ?? 0);
+                if (top > 0 && resultCount === top) {
+                    return createExternalContentResponse({
+                        ...queryResult,
+                        truncated: true,
+                        note: `The result reached the requested top limit of ${top}. Raise the top argument to retrieve more results.`,
+                    }, "wiql query results");
+                }
                 return createExternalContentResponse(queryResult, "wiql query results");
             }
             return { content: [{ type: "text", text: `Unknown action: ${action}` }], isError: true };
@@ -340,8 +410,9 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
             return { content: [{ type: "text", text: msgs[action] ?? `Error: ${errorMessage}` }], isError: true };
         }
     });
+    witQueryTool.update({ title: "Get and run work item queries" });
     // --- wit_backlog ------------------------------------------------------------
-    server.tool(WORKITEM_TOOLS.wit_backlog, "Retrieve backlog data for a project and team. Use the action parameter to specify the operation.", {
+    const witBacklogTool = server.tool(WORKITEM_TOOLS.wit_backlog, "Retrieve backlog data for a project and team. Use the action parameter to specify the operation.", {
         action: z
             .enum(["list", "list_work_items", "reorder"])
             .describe("The action to perform. Options: list (list backlog levels for a team), list_work_items (list work items in a specific backlog level), reorder (move work items to a new position in a backlog or iteration)."),
@@ -409,15 +480,16 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
             return { content: [{ type: "text", text: msgs[action] ?? `Error: ${errorMessage}` }], isError: true };
         }
     });
+    witBacklogTool.update({ title: "Manage work item backlogs" });
     // --- wit_work_item_attachment -----------------------------------------------
-    server.tool(WORKITEM_TOOLS.wit_work_item_attachment, "Download a work item attachment by its ID. By default returns the content as a base64-encoded resource. If savePath is provided, saves the file locally to that directory and returns the file path instead. Useful for viewing images (e.g. screenshots) or other files attached to work items such as bugs. If a project is not specified, you will be prompted to select one.", {
+    const witWorkItemAttachmentTool = server.tool(WORKITEM_TOOLS.wit_work_item_attachment, "Download a work item attachment by its ID. By default returns the content as a base64-encoded resource. If savePath is provided, saves the file locally to that directory and returns the file path instead. Useful for viewing images (e.g. screenshots) or other files attached to work items such as bugs. If a project is not specified, you will be prompted to select one.", {
         project: z.string().optional().describe("The name or ID of the Azure DevOps project. Reuse from prior context if already known. If not provided, a project selection prompt will be shown."),
-        attachmentId: z.string().describe("The GUID of the attachment. Found in the attachment URL: https://dev.azure.com/{org}/{project}/_apis/wit/attachments/{attachmentId}"),
+        attachmentId: z.string().describe("The GUID of the attachment. Found in the attachment URL: https://dev.azure.com/{org}/{project}/_apis/wit/attachments/{attachmentId}."),
         fileName: z.string().optional().describe("The file name of the attachment, e.g. 'screenshot.png'. Used to determine the MIME type or the saved file's name."),
         savePath: z
             .string()
             .optional()
-            .describe("Optional local directory path where the file should be saved. Must be a relative path (e.g. 'temp' or 'downloads/attachments'); absolute paths and path traversals are not allowed. If provided, saves the attachment to this directory and returns the file path. If omitted, returns the content as a base64-encoded resource."),
+            .describe("Optional local directory path where the downloaded file should be saved. Must be a relative path (e.g. 'temp' or 'downloads/attachments') to an existing directory that resolves (including symlinks) inside the server's working directory; absolute paths are not allowed. If provided, saves the attachment to this directory and returns the file path. If omitted, returns the content as a base64-encoded resource."),
     }, async ({ project, attachmentId, fileName, savePath }) => {
         const isAbsolutePath = (value) => path.posix.isAbsolute(value) || path.win32.isAbsolute(value);
         const hasDriveLetter = (value) => /^[a-zA-Z]:/.test(value);
@@ -426,6 +498,14 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
         }
         if (fileName !== undefined && fileName.includes("..")) {
             throw new Error("Invalid fileName: path traversal is not allowed.");
+        }
+        if (!attachmentId)
+            return { content: [{ type: "text", text: "attachmentId is required for download" }], isError: true };
+        if (savePath) {
+            const localFileName = fileName ?? attachmentId;
+            if (!localFileName || localFileName.includes("\0") || path.posix.basename(localFileName) !== localFileName || path.win32.basename(localFileName) !== localFileName) {
+                throw new Error("Invalid fileName: path components are not allowed.");
+            }
         }
         try {
             const connection = await connectionProvider();
@@ -438,6 +518,12 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
             }
             const workItemApi = await connection.getWorkItemTrackingApi();
             const stream = await workItemApi.getAttachmentContent(attachmentId, fileName, resolvedProject);
+            const responseStream = stream;
+            if (responseStream.statusCode !== undefined && (responseStream.statusCode < 200 || responseStream.statusCode >= 300)) {
+                responseStream.resume();
+                const statusMessage = responseStream.statusMessage ? ` ${responseStream.statusMessage}` : "";
+                throw new Error(`Attachment download failed: HTTP ${responseStream.statusCode}${statusMessage}`);
+            }
             const chunks = [];
             await new Promise((resolve, reject) => {
                 stream.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
@@ -446,12 +532,21 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
             });
             const buffer = Buffer.concat(chunks);
             if (savePath) {
-                const resolvedFileName = fileName ?? attachmentId;
-                const localFilePath = path.join(savePath, resolvedFileName);
-                if (fs.existsSync(localFilePath)) {
-                    throw new Error(`File already exists: ${localFilePath}`);
+                const workspaceRoot = await realpath(process.cwd());
+                const resolvedDirectory = await realpath(path.resolve(workspaceRoot, savePath));
+                const relativeDirectory = path.relative(workspaceRoot, resolvedDirectory);
+                if (relativeDirectory === ".." || relativeDirectory.startsWith(`..${path.sep}`) || path.isAbsolute(relativeDirectory)) {
+                    throw new Error("Invalid savePath: destination must remain inside the workspace.");
                 }
-                fs.writeFileSync(localFilePath, buffer);
+                const localFilePath = path.resolve(resolvedDirectory, fileName ?? attachmentId);
+                // O_EXCL fails if the file (or a symlink) already exists, so there is no check-then-write race.
+                const file = await open(localFilePath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600);
+                try {
+                    await file.writeFile(buffer);
+                }
+                finally {
+                    await file.close();
+                }
                 return {
                     content: [{ type: "text", text: `Attachment saved to: ${localFilePath}` }],
                 };
@@ -482,8 +577,85 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
             };
         }
     });
+    witWorkItemAttachmentTool.update({ title: "Download work item attachment" });
+    // --- wit_work_item_attachment_upload ----------------------------------------
+    const witWorkItemAttachmentUploadTool = server.tool(WORKITEM_TOOLS.wit_work_item_attachment_upload, "Upload base64-encoded content as a new work item attachment. This tool only uploads the attachment; use wit_work_item_attachment_link separately to link the returned attachment URL to a work item.", {
+        project: z.string().optional().describe("The name or ID of the Azure DevOps project. Reuse from prior context if already known. If not provided, a project selection prompt will be shown."),
+        fileName: z.string().describe("The name of the file to upload, e.g. 'screenshot.png'."),
+        content: z.string().describe("Base64-encoded file content to upload."),
+    }, async ({ project, fileName, content }) => {
+        try {
+            if (fileName.includes(".."))
+                return { content: [{ type: "text", text: "Invalid fileName: path traversal is not allowed." }], isError: true };
+            if (!content)
+                return { content: [{ type: "text", text: "content is required for upload" }], isError: true };
+            if (!/^[A-Za-z0-9+/]+={0,2}$/.test(content))
+                return { content: [{ type: "text", text: "content must be valid base64-encoded data" }], isError: true };
+            const connection = await connectionProvider();
+            let resolvedProject = project;
+            if (!resolvedProject) {
+                const result = await elicitProject(server, connection, "Select the Azure DevOps project to upload the work item attachment to.");
+                if ("response" in result)
+                    return result.response;
+                resolvedProject = result.resolved;
+            }
+            const workItemApi = await connection.getWorkItemTrackingApi();
+            const attachmentReference = await workItemApi.createAttachment({}, Readable.from(Buffer.from(content, "base64")), fileName, undefined, resolvedProject);
+            return { content: [{ type: "text", text: JSON.stringify(attachmentReference, null, 2) }] };
+        }
+        catch (error) {
+            const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+            return {
+                content: [{ type: "text", text: `Error uploading work item attachment: ${errorMessage}` }],
+                isError: true,
+            };
+        }
+    });
+    witWorkItemAttachmentUploadTool.update({ title: "Upload work item attachment" });
+    // --- wit_work_item_attachment_link ------------------------------------------
+    const witWorkItemAttachmentLinkTool = server.tool(WORKITEM_TOOLS.wit_work_item_attachment_link, "Link an uploaded attachment to a work item using the attachment URL returned by wit_work_item_attachment_upload.", {
+        project: z.string().optional().describe("The name or ID of the Azure DevOps project. Reuse from prior context if already known. If not provided, a project selection prompt will be shown."),
+        workItemId: z.coerce.number().min(1).describe("The ID of the work item to link the uploaded attachment to."),
+        attachmentUrl: z.string().url().describe("The attachment URL returned by wit_work_item_attachment_upload."),
+        comment: z.string().optional().describe("Optional comment to include with the attachment link."),
+    }, async ({ project, workItemId, attachmentUrl, comment }) => {
+        try {
+            const connection = await connectionProvider();
+            let resolvedProject = project;
+            if (!resolvedProject) {
+                const result = await elicitProject(server, connection, "Select the Azure DevOps project containing the work item to link the attachment to.");
+                if ("response" in result)
+                    return result.response;
+                resolvedProject = result.resolved;
+            }
+            const patchDocument = [
+                {
+                    op: "add",
+                    path: "/relations/-",
+                    value: {
+                        rel: "AttachedFile",
+                        url: attachmentUrl,
+                        attributes: { comment: comment || "" },
+                    },
+                },
+            ];
+            const workItemApi = await connection.getWorkItemTrackingApi();
+            const workItem = await workItemApi.updateWorkItem({}, patchDocument, workItemId, resolvedProject);
+            if (!workItem)
+                throw new Error("Work item not found");
+            return { content: [{ type: "text", text: JSON.stringify({ attachmentUrl, workItemId }, null, 2) }] };
+        }
+        catch (error) {
+            const errorMessage = error instanceof Error ? error.message : "Unknown error occurred";
+            return {
+                content: [{ type: "text", text: `Error linking work item attachment: ${errorMessage}` }],
+                isError: true,
+            };
+        }
+    });
+    witWorkItemAttachmentLinkTool.update({ title: "Link work item attachment" });
     // --- wit_work_item_write ----------------------------------------------------
-    server.tool(WORKITEM_TOOLS.wit_work_item_write, "Write operations for work items. Use the action parameter to specify the operation.", {
+    const witWorkItemWriteTool = server.tool(WORKITEM_TOOLS.wit_work_item_write, "Write operations for work items. Use the action parameter to specify the operation.", {
         action: z
             .enum(["create", "update", "update_batch", "add_child"])
             .describe("The action to perform. Options: create (create a new work item), update (update fields on a single work item), update_batch (update multiple work items in one call), add_child (create child work items under a parent)."),
@@ -504,16 +676,15 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
                 .string()
                 .transform((val) => val.toLowerCase())
                 .pipe(z.enum(["add", "replace", "remove", "test"]))
-                .default("add")
+                .prefault("add")
                 .describe("The operation to perform. Use 'test' with path '/rev' to enforce optimistic concurrency."),
             path: z.string().describe("The path to operate on, e.g. '/fields/System.Title' or '/rev' for a revision test."),
-            value: z
-                .union([z.string(), z.number(), z.boolean(), z.null()])
+            value: jsonPatchValueSchema
                 .optional()
-                .describe("The operation value. Required for add, replace, and test; omit for remove. For a test on '/rev', pass the numeric revision previously read."),
+                .describe("The JSON operation value, including objects and arrays. Required for add, replace, and test; omit for remove. Pass relation objects directly, not as JSON strings. For a test on '/rev', pass the numeric revision previously read."),
         }))
             .optional()
-            .describe('Field updates for a single work item. Required for: update. For a safe read-modify-write, prepend a test operation on "/rev" with value set to the numeric revision returned by the preceding read; Azure DevOps rejects the entire update if the current revision differs.'),
+            .describe('JSON Patch operations for fields and relations on a single work item. Required for: update. For a safe read-modify-write, prepend a test operation on "/rev" with value set to the numeric revision returned by the preceding read; Azure DevOps rejects the entire update if the current revision differs.'),
         batchUpdates: z
             .array(z.object({
             op: z.enum(["Add", "Replace", "Remove"]).default("Add").describe("The operation to perform."),
@@ -720,8 +891,9 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
             return { content: [{ type: "text", text: msgs[action] ?? `Error: ${errorMessage}` }], isError: true };
         }
     });
+    witWorkItemWriteTool.update({ title: "Manage work items" });
     // --- wit_work_item_comment_write --------------------------------------------
-    server.tool(WORKITEM_TOOLS.wit_work_item_comment_write, "Write operations for work item comments. Use the action parameter to specify the operation.", {
+    const witWorkItemCommentWriteTool = server.tool(WORKITEM_TOOLS.wit_work_item_comment_write, "Write operations for work item comments. Use the action parameter to specify the operation.", {
         action: z.enum(["add", "update"]).describe("The action to perform. Options: add (add a comment to a work item), update (update an existing comment on a work item)."),
         project: z.string().optional().describe("The name or ID of the Azure DevOps project. Reuse from prior context if already known. If not provided, a project selection prompt will be shown."),
         workItemId: z.coerce.number().min(1).optional().describe("The ID of the work item. Required for: add, update."),
@@ -746,7 +918,7 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
             const orgUrl = connection.serverUrl;
             const accessToken = await tokenProvider();
             const formatParameter = (format ?? "Markdown") === "Markdown" ? 0 : 1;
-            const resolvedText = await resolveCommentMentions(text, format, tokenProvider, connectionProvider, userAgentProvider);
+            const resolvedText = await prepareCommentText(text, format, tokenProvider, connectionProvider, userAgentProvider);
             if (action === "add") {
                 const response = await fetch(`${orgUrl}/${encodeURIComponent(resolvedProject)}/_apis/wit/workItems/${workItemId}/comments?format=${formatParameter}&api-version=${markdownCommentsApiVersion}`, {
                     method: "POST",
@@ -760,7 +932,10 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
                 if (!response.ok) {
                     throw new Error(`Failed to add a work item comment: ${response.statusText}`);
                 }
-                return { content: [{ type: "text", text: await response.text() }] };
+                const added = JSON.parse(await response.text());
+                return {
+                    content: [{ type: "text", text: JSON.stringify({ workItemId: added.workItemId, commentId: added.id, version: added.version, createdDate: added.createdDate, url: added.url }, null, 2) }],
+                };
             }
             if (action === "update") {
                 if (!commentId)
@@ -777,7 +952,12 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
                 if (!response.ok) {
                     throw new Error(`Failed to update work item comment: ${response.statusText}`);
                 }
-                return { content: [{ type: "text", text: await response.text() }] };
+                const updated = JSON.parse(await response.text());
+                return {
+                    content: [
+                        { type: "text", text: JSON.stringify({ workItemId: updated.workItemId, commentId: updated.id, version: updated.version, createdDate: updated.createdDate, url: updated.url }, null, 2) },
+                    ],
+                };
             }
             return { content: [{ type: "text", text: `Unknown action: ${action}` }], isError: true };
         }
@@ -790,8 +970,9 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
             return { content: [{ type: "text", text: msgs[action] ?? `Error: ${errorMessage}` }], isError: true };
         }
     });
+    witWorkItemCommentWriteTool.update({ title: "Manage work item comments" });
     // --- wit_work_item_link_write -----------------------------------------------
-    server.tool(WORKITEM_TOOLS.wit_work_item_link_write, "Write operations for work item links. Use the action parameter to specify the operation.", {
+    const witWorkItemLinkWriteTool = server.tool(WORKITEM_TOOLS.wit_work_item_link_write, "Write operations for work item links. Use the action parameter to specify the operation.", {
         action: z
             .enum(["link", "unlink", "link_to_pull_request", "add_artifact_link"])
             .describe("The action to perform. Options: link (link two work items together), unlink (remove links from a work item), link_to_pull_request (link a work item to a pull request), add_artifact_link (add a repository, branch, commit, or build artifact link to a work item)."),
@@ -904,7 +1085,13 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
                     throw new Error(`Failed to update work items in batch: ${response.statusText}`);
                 }
                 const result = await response.json();
-                return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+                const linked = result.value.map(({ code, body: entryBody }, index) => {
+                    if (code < 200 || code >= 300)
+                        return { id: uniqueIds[index], error: entryBody };
+                    const workItem = JSON.parse(entryBody);
+                    return { id: workItem.id, rev: workItem.rev, url: workItem.url, added: body[index].body.map(({ value }) => ({ rel: value.rel, target: value.url })) };
+                });
+                return { content: [{ type: "text", text: JSON.stringify(linked, null, 2) }] };
             }
             if (action === "unlink") {
                 if (!id)
@@ -942,10 +1129,7 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
                     content: [
                         {
                             type: "text",
-                            text: `Removed ${removedRelations.length} link(s) of type '${type}':\n` +
-                                JSON.stringify(removedRelations, null, 2) +
-                                `\n\nUpdated work item result:\n` +
-                                JSON.stringify(updatedWorkItem, null, 2),
+                            text: JSON.stringify({ id: updatedWorkItem.id, rev: updatedWorkItem.rev, url: updatedWorkItem.url, removed: removedRelations.map((relation) => ({ rel: relation.rel, target: relation.url })) }, null, 2),
                         },
                     ],
                     isError: false,
@@ -980,7 +1164,7 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
                     return { content: [{ type: "text", text: "Work item update failed" }], isError: true };
                 }
                 return {
-                    content: [{ type: "text", text: JSON.stringify({ workItemId, pullRequestId, success: true }, null, 2) }],
+                    content: [{ type: "text", text: JSON.stringify({ id: workItem.id, rev: workItem.rev, url: workItem.url, added: [{ rel: "ArtifactLink", target: vstfsUrl }] }, null, 2) }],
                 };
             }
             if (action === "add_artifact_link") {
@@ -1083,7 +1267,7 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
                     content: [
                         {
                             type: "text",
-                            text: JSON.stringify({ workItemId, artifactUri: finalArtifactUri, linkType: effectiveLinkType, comment: comment || null, success: true }, null, 2),
+                            text: JSON.stringify({ id: workItem.id, rev: workItem.rev, url: workItem.url, added: [{ rel: "ArtifactLink", target: finalArtifactUri }] }, null, 2),
                         },
                     ],
                 };
@@ -1101,6 +1285,7 @@ function configureWorkItemTools(server, tokenProvider, connectionProvider, userA
             return { content: [{ type: "text", text: msgs[action] ?? `Error: ${errorMessage}` }], isError: true };
         }
     });
+    witWorkItemLinkWriteTool.update({ title: "Manage work item links" });
 }
 function getMimeType(fileName) {
     const ext = fileName?.split(".").pop()?.toLowerCase();

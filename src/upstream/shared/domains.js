@@ -15,7 +15,6 @@ export var Domain;
     Domain["WIKI"] = "wiki";
     Domain["WORK"] = "work";
     Domain["WORK_ITEMS"] = "work-items";
-    Domain["MCP_APPS"] = "mcp-apps";
 })(Domain || (Domain = {}));
 export const ALL_DOMAINS = "all";
 /**
@@ -70,9 +69,7 @@ export class DomainsManager {
                 this.enableAllDomains();
             }
             else {
-                logger.error(`Error: Specified invalid domain '${domain}'. Please specify exactly as available domains: ${Object.values(Domain)
-                    .filter((d) => d !== Domain.MCP_APPS)
-                    .join(", ")}`);
+                logger.error(`Error: Specified invalid domain '${domain}'. Please specify exactly as available domains: ${Object.values(Domain).join(", ")}`);
             }
         });
         if (this.enabledDomains.size === 0) {
@@ -80,9 +77,7 @@ export class DomainsManager {
         }
     }
     enableAllDomains() {
-        Object.values(Domain)
-            .filter((domain) => domain !== Domain.MCP_APPS)
-            .forEach((domain) => this.enabledDomains.add(domain));
+        Object.values(Domain).forEach((domain) => this.enabledDomains.add(domain));
     }
     /**
      * Check if a specific domain is enabled

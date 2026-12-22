@@ -3,13 +3,37 @@
 import { apiVersion, getEnumKeys, safeEnumConvert } from "../utils.js";
 import { BuildQueryOrder, DefinitionQueryOrder } from "azure-devops-node-api/interfaces/BuildInterfaces.js";
 import { z } from "zod";
+const buildQueryOrderKeys = getEnumKeys(BuildQueryOrder);
+const definitionQueryOrderKeys = getEnumKeys(DefinitionQueryOrder);
 import { StageUpdateType } from "azure-devops-node-api/interfaces/BuildInterfaces.js";
 import { ConfigurationType, RepositoryType } from "azure-devops-node-api/interfaces/PipelinesInterfaces.js";
 import { mkdirSync, createWriteStream } from "fs";
 import { createExternalContentResponse } from "../shared/content-safety.js";
+import { dateInputSchema } from "../shared/tool-schemas.js";
 import { join, posix, resolve, win32 } from "path";
+import { Readable, Transform } from "stream";
+import { pipeline } from "stream/promises";
 import { pipelinesWriteShape } from "./pipelines.dto.js";
 const errorResult = (text) => ({ content: [{ type: "text", text }], isError: true });
+const MAX_ARTIFACT_FILE_BYTES = 1024 * 1024 * 1024;
+const MAX_ARTIFACT_BASE64_BYTES = 10 * 1024 * 1024;
+const TRUSTED_ARTIFACT_HOSTS = ["dev.azure.com"];
+const TRUSTED_ARTIFACT_HOST_SUFFIXES = [".dev.azure.com", ".visualstudio.com"];
+function isTrustedArtifactUrl(url) {
+    const hostname = url.hostname.toLowerCase();
+    return url.protocol === "https:" && (TRUSTED_ARTIFACT_HOSTS.includes(hostname) || TRUSTED_ARTIFACT_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix)));
+}
+function getArtifactResponseStream(response) {
+    if (!response.body)
+        throw new Error("Artifact download returned an empty response body.");
+    return Readable.fromWeb(response.body);
+}
+function validateArtifactContentLength(response, maxBytes, limitDescription) {
+    const contentLength = Number(response.headers.get("content-length"));
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+        throw new Error(`Artifact download exceeds the ${limitDescription} limit.`);
+    }
+}
 async function runPipeline(args, connectionProvider) {
     if (!args.pipelineId)
         return errorResult("pipelineId is required for run_pipeline");
@@ -116,7 +140,7 @@ const PIPELINE_TOOLS = {
 };
 function configurePipelineTools(server, tokenProvider, connectionProvider, userAgentProvider) {
     // ─── pipelines_build ────────────────────────────────────────────────────────
-    server.tool(PIPELINE_TOOLS.pipelines_build, "Retrieve build data for a project. Use the action parameter to specify the operation.", {
+    const pipelinesBuildTool = server.tool(PIPELINE_TOOLS.pipelines_build, "Retrieve build data for a project. Use the action parameter to specify the operation.", {
         action: z
             .enum(["list", "get_status", "get_changes"])
             .describe("The action to perform. Options: list (list builds with optional filters), get_status (get status, issues, and report metadata for a build), get_changes (get commits and work items associated with a build)."),
@@ -126,8 +150,8 @@ function configurePipelineTools(server, tokenProvider, connectionProvider, userA
         definitions: z.array(z.coerce.number().min(1)).optional().describe("Array of build definition IDs to filter builds. Used for: list."),
         queues: z.array(z.coerce.number().min(1)).optional().describe("Array of queue IDs to filter builds. Used for: list."),
         buildNumber: z.string().optional().describe("Build number to filter builds. Used for: list."),
-        minTime: z.coerce.date().optional().describe("Minimum finish time to filter builds. Used for: list."),
-        maxTime: z.coerce.date().optional().describe("Maximum finish time to filter builds. Used for: list."),
+        minTime: dateInputSchema.optional().describe("Minimum finish time to filter builds. Used for: list."),
+        maxTime: dateInputSchema.optional().describe("Maximum finish time to filter builds. Used for: list."),
         requestedFor: z.string().optional().describe("User ID or name who requested the build. Used for: list."),
         reasonFilter: z.number().optional().describe("Reason filter (see BuildReason enum). Used for: list."),
         statusFilter: z.number().optional().describe("Status filter (see BuildStatus enum). Used for: list."),
@@ -138,7 +162,7 @@ function configurePipelineTools(server, tokenProvider, connectionProvider, userA
         continuationToken: z.string().optional().describe("Token for continuing paged results. Used for: list, get_changes."),
         maxBuildsPerDefinition: z.number().optional().describe("Maximum number of builds per definition. Used for: list."),
         deletedFilter: z.number().optional().describe("Filter for deleted builds (see QueryDeletedOption enum). Used for: list."),
-        queryOrder: z.string().optional().describe("Order in which builds are returned (BuildQueryOrder values). Used for: list."),
+        queryOrder: z.enum(buildQueryOrderKeys).optional().describe("Order in which builds are returned. Used for: list."),
         branchName: z.string().optional().describe("Branch name to filter builds. Used for: list."),
         buildIds: z.array(z.coerce.number().min(1)).optional().describe("Array of specific build IDs to retrieve. Used for: list."),
         repositoryId: z.string().optional().describe("Repository ID to filter builds. Used for: list."),
@@ -177,8 +201,9 @@ function configurePipelineTools(server, tokenProvider, connectionProvider, userA
             return { content: [{ type: "text", text: msgs[action] ?? `Error: ${errorMessage}` }], isError: true };
         }
     });
+    pipelinesBuildTool.update({ title: "Get builds" });
     // ─── pipelines_build_log ────────────────────────────────────────────────────
-    server.tool(PIPELINE_TOOLS.pipelines_build_log, "Retrieve build log data for a project. Use the action parameter to specify the operation.", {
+    const pipelinesBuildLogTool = server.tool(PIPELINE_TOOLS.pipelines_build_log, "Retrieve build log data for a project. Use the action parameter to specify the operation.", {
         action: z.enum(["list", "get_content"]).describe("The action to perform. Options: list (list available logs for a build), get_content (get the text content of a specific log by ID)."),
         project: z.string().describe("Project ID or name."),
         buildId: z.coerce.number().min(1).describe("ID of the build. Required for all actions."),
@@ -210,8 +235,9 @@ function configurePipelineTools(server, tokenProvider, connectionProvider, userA
             return { content: [{ type: "text", text: msgs[action] ?? `Error: ${errorMessage}` }], isError: true };
         }
     });
+    pipelinesBuildLogTool.update({ title: "Get build logs" });
     // ─── pipelines_definition ───────────────────────────────────────────────────
-    server.tool(PIPELINE_TOOLS.pipelines_definition, "Retrieve pipeline definition data for a project. Use the action parameter to specify the operation.", {
+    const pipelinesDefinitionTool = server.tool(PIPELINE_TOOLS.pipelines_definition, "Retrieve pipeline definition data for a project. Use the action parameter to specify the operation.", {
         action: z
             .enum(["list", "list_revisions"])
             .describe("The action to perform. Options: list (list pipeline definitions with optional filters), list_revisions (list revision history for a pipeline definition)."),
@@ -222,13 +248,13 @@ function configurePipelineTools(server, tokenProvider, connectionProvider, userA
         repositoryType: z.enum(["TfsGit", "GitHub", "BitbucketCloud"]).optional().describe("Repository type to filter definitions. Used for: list."),
         name: z.string().optional().describe("Name filter for build definitions. Used for: list."),
         path: z.string().optional().describe("Path filter for build definitions. Used for: list."),
-        queryOrder: z.string().optional().describe("Order in which definitions are returned (DefinitionQueryOrder values). Used for: list."),
+        queryOrder: z.enum(definitionQueryOrderKeys).optional().describe("Order in which definitions are returned. Used for: list."),
         top: z.number().optional().describe("Maximum number of definitions to return. Used for: list."),
         continuationToken: z.string().optional().describe("Token for continuing paged results. Used for: list."),
-        minMetricsTime: z.coerce.date().optional().describe("Minimum metrics time to filter definitions. Used for: list."),
+        minMetricsTime: dateInputSchema.optional().describe("Minimum metrics time to filter definitions. Used for: list."),
         definitionIds: z.array(z.coerce.number().min(1)).optional().describe("Array of definition IDs to filter. Used for: list."),
-        builtAfter: z.coerce.date().optional().describe("Return definitions that have builds after this date. Used for: list."),
-        notBuiltAfter: z.coerce.date().optional().describe("Return definitions without builds after this date. Used for: list."),
+        builtAfter: dateInputSchema.optional().describe("Return definitions that have builds after this date. Used for: list."),
+        notBuiltAfter: dateInputSchema.optional().describe("Return definitions without builds after this date. Used for: list."),
         includeAllProperties: z.boolean().optional().describe("Whether to include all properties in results. Used for: list."),
         includeLatestBuilds: z.boolean().optional().describe("Whether to include the latest builds for each definition. Used for: list."),
         taskIdFilter: z.string().optional().describe("Task ID to filter build definitions. Used for: list."),
@@ -272,8 +298,9 @@ function configurePipelineTools(server, tokenProvider, connectionProvider, userA
             return { content: [{ type: "text", text: msgs[action] ?? `Error: ${errorMessage}` }], isError: true };
         }
     });
+    pipelinesDefinitionTool.update({ title: "List pipeline definitions and revisions" });
     // ─── pipelines_run ──────────────────────────────────────────────────────────
-    server.tool(PIPELINE_TOOLS.pipelines_run, "Retrieve pipeline run data for a project. Use the action parameter to specify the operation.", {
+    const pipelinesRunTool = server.tool(PIPELINE_TOOLS.pipelines_run, "Retrieve pipeline run data for a project. Use the action parameter to specify the operation.", {
         action: z.enum(["get", "list"]).describe("The action to perform. Options: get (get a single pipeline run), list (list runs for a pipeline)."),
         project: z.string().describe("Project ID or name."),
         pipelineId: z.coerce.number().min(1).describe("ID of the pipeline. Required for all actions."),
@@ -303,7 +330,8 @@ function configurePipelineTools(server, tokenProvider, connectionProvider, userA
             return { content: [{ type: "text", text: msgs[action] ?? `Error: ${errorMessage}` }], isError: true };
         }
     });
-    server.tool(PIPELINE_TOOLS.pipelines_artifact, "Retrieve and download build artifacts. Use the action parameter to specify the operation.", {
+    pipelinesRunTool.update({ title: "Get pipeline runs" });
+    const pipelinesArtifactTool = server.tool(PIPELINE_TOOLS.pipelines_artifact, "Retrieve and download build artifacts. Use the action parameter to specify the operation.", {
         action: z.enum(["list", "download"]).describe("The action to perform. Options: list (list artifacts for a build), download (download a named build artifact)."),
         project: z.string().describe("Project ID or name."),
         buildId: z.coerce.number().min(1).describe("ID of the build. Required for all actions."),
@@ -338,25 +366,51 @@ function configurePipelineTools(server, tokenProvider, connectionProvider, userA
                 if (!artifact) {
                     return { content: [{ type: "text", text: `Artifact ${resolvedArtifactName} not found in build ${buildId}.` }], isError: true };
                 }
-                const fileStream = await buildApi.getArtifactContentZip(project, buildId, resolvedArtifactName);
+                if (!artifact.resource?.downloadUrl) {
+                    throw new Error(`Artifact ${resolvedArtifactName} does not have a download URL.`);
+                }
+                const downloadUrl = new URL(artifact.resource.downloadUrl);
+                if (!isTrustedArtifactUrl(downloadUrl)) {
+                    throw new Error(`Untrusted artifact download URL '${downloadUrl.origin}'.`);
+                }
+                const accessToken = await tokenProvider();
+                const response = await fetch(artifact.resource.downloadUrl, {
+                    headers: { "Authorization": `Bearer ${accessToken}`, "User-Agent": userAgentProvider() },
+                });
+                if (!response.ok) {
+                    throw new Error(`Artifact download failed: ${response.status} ${response.statusText}`);
+                }
                 if (destinationPath) {
+                    validateArtifactContentLength(response, MAX_ARTIFACT_FILE_BYTES, "1 GB file size");
                     const fullDestinationPath = resolve(destinationPath);
                     mkdirSync(fullDestinationPath, { recursive: true });
                     const fileDestinationPath = join(fullDestinationPath, `${resolvedArtifactName}.zip`);
                     const writeStream = createWriteStream(fileDestinationPath);
-                    await new Promise((resolve, reject) => {
-                        fileStream.pipe(writeStream);
-                        fileStream.on("end", () => resolve());
-                        fileStream.on("error", (err) => reject(err));
+                    let downloadedBytes = 0;
+                    const sizeLimitStream = new Transform({
+                        transform(chunk, _encoding, callback) {
+                            downloadedBytes += chunk.length;
+                            if (downloadedBytes > MAX_ARTIFACT_FILE_BYTES) {
+                                callback(new Error("Artifact download exceeds the 1 GB file size limit."));
+                                return;
+                            }
+                            callback(null, chunk);
+                        },
                     });
+                    await pipeline(getArtifactResponseStream(response), sizeLimitStream, writeStream);
                     return { content: [{ type: "text", text: `Artifact ${resolvedArtifactName} downloaded to ${destinationPath}.` }] };
                 }
+                validateArtifactContentLength(response, MAX_ARTIFACT_BASE64_BYTES, "10 MB base64 response size");
                 const chunks = [];
-                await new Promise((resolve, reject) => {
-                    fileStream.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-                    fileStream.on("end", () => resolve());
-                    fileStream.on("error", (err) => reject(err));
-                });
+                let downloadedBytes = 0;
+                for await (const chunk of getArtifactResponseStream(response)) {
+                    const bufferChunk = Buffer.from(chunk);
+                    downloadedBytes += bufferChunk.length;
+                    if (downloadedBytes > MAX_ARTIFACT_BASE64_BYTES) {
+                        throw new Error("Artifact download exceeds the 10 MB base64 response size limit.");
+                    }
+                    chunks.push(bufferChunk);
+                }
                 const buffer = Buffer.concat(chunks);
                 const base64Data = buffer.toString("base64");
                 return {
@@ -374,8 +428,9 @@ function configurePipelineTools(server, tokenProvider, connectionProvider, userA
             return { content: [{ type: "text", text: msgs[action] ?? `Error: ${errorMessage}` }], isError: true };
         }
     });
+    pipelinesArtifactTool.update({ title: "List and download build artifacts" });
     // ─── pipelines_write ────────────────────────────────────────────────────────
-    server.tool(PIPELINE_TOOLS.pipelines_write, "Write operations for pipelines and builds. Use the action parameter to specify the operation.", pipelinesWriteShape, async (args) => {
+    const pipelinesWriteTool = server.tool(PIPELINE_TOOLS.pipelines_write, "Write operations for pipelines and builds. Use the action parameter to specify the operation.", pipelinesWriteShape, async (args) => {
         try {
             switch (args.action) {
                 case "run_pipeline":
@@ -397,5 +452,6 @@ function configurePipelineTools(server, tokenProvider, connectionProvider, userA
             return errorResult(`${pipelinesWriteErrorPrefixes[args.action]}${message}`);
         }
     });
+    pipelinesWriteTool.update({ title: "Manage pipelines and builds" });
 }
 export { PIPELINE_TOOLS, configurePipelineTools, runPipeline, createPipeline, renamePipeline, updateBuildStage };

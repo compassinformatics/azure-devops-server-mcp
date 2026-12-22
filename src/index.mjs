@@ -249,12 +249,22 @@ function parseDomainsInput(value) {
 
 function installBearerToBasicFetchInterceptor(rawPat) {
   const basicHeaderValue = `Basic ${Buffer.from(`:${rawPat}`).toString('base64')}`;
+  const bearerPatValue = `Bearer ${rawPat}`;
+  const trustedOrigin = new URL(serverUrl).origin;
   const originalFetch = globalThis.fetch;
 
   globalThis.fetch = async (input, init = {}) => {
-    const headers = new Headers(init.headers || {});
+    const headers = new Headers(
+      init.headers || (input instanceof Request ? input.headers : undefined),
+    );
     const authHeader = headers.get('Authorization');
-    if (authHeader?.startsWith('Bearer ')) {
+    if (authHeader === bearerPatValue) {
+      const requestUrl = new URL(input instanceof Request ? input.url : input.toString());
+      if (requestUrl.origin !== trustedOrigin) {
+        throw new Error(
+          `Refusing to send Azure DevOps PAT to untrusted destination '${requestUrl.origin}'.`,
+        );
+      }
       headers.set('Authorization', basicHeaderValue);
     }
 
