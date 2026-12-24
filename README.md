@@ -48,6 +48,8 @@ when none of the PAT environment variables are set. Trailing slashes are ignored
 Environment variables take precedence if configured. Remove a saved PAT with
 `ado-server-mcp-credential delete <collection-url>`.
 
+At startup, the server reports the PAT source on stderr without printing the token.
+
 Example:
 
 ```

@@ -8,7 +8,7 @@ import { DomainsManager } from './upstream/shared/domains.js';
 import { configureAllTools } from './upstream/tools.js';
 
 const serverUrl = normalizeServerUrl(process.env.ADO_SERVER_URL);
-const pat = await resolvePat(serverUrl);
+const { pat, source: patSource } = await resolvePat(serverUrl);
 const apiVersion = process.env.ADO_API_VERSION || '7.0';
 const domainsInput = parseDomainsInput(process.env.ADO_DOMAINS);
 const defaultTop = 50;
@@ -24,6 +24,8 @@ if (!pat) {
     'No PAT configured. Set ADO_PAT (or ADO_MCP_AUTH_TOKEN/PERSONAL_ACCESS_TOKEN), or store one with ado-server-mcp-credential on Windows.',
   );
 }
+
+console.error(`Using PAT from ${patSource}.`);
 
 const mcp = new McpServer({
   name: 'ado-server-2022-onprem',
@@ -237,19 +239,20 @@ function normalizeServerUrl(raw) {
 }
 
 async function resolvePat(collectionUrl) {
-  const environmentPat =
-    process.env.ADO_PAT ||
-    process.env.ADO_MCP_AUTH_TOKEN ||
-    process.env.PERSONAL_ACCESS_TOKEN;
-  if (environmentPat) {
-    return environmentPat;
+  for (const name of ['ADO_PAT', 'ADO_MCP_AUTH_TOKEN', 'PERSONAL_ACCESS_TOKEN']) {
+    if (process.env[name]) {
+      return { pat: process.env[name], source: `environment variable ${name}` };
+    }
   }
 
   if (process.platform === 'win32' && collectionUrl) {
-    return (await getStoredPat(collectionUrl)) || '';
+    const storedPat = await getStoredPat(collectionUrl);
+    if (storedPat) {
+      return { pat: storedPat, source: 'Windows Credential Manager' };
+    }
   }
 
-  return '';
+  return { pat: '', source: '' };
 }
 
 function parseDomainsInput(value) {
