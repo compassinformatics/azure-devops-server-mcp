@@ -83,3 +83,40 @@ ADO_DOMAINS=core,work,work-items,repositories,pipelines,wiki,search,test-plans,a
 - Search and identity APIs are routed through your on-prem collection URL instead of cloud-only hosts.
 - Some upstream tools depend on features/services that may not be installed in a given on-prem deployment; those tools will return API errors from the server if unavailable.
 - TFVC changeset support remains available via the legacy tools and is read-only.
+
+## VS Code
+
+Use the following MCP configuration in VS Code when reading PAT from an environmental variable:
+
+```
+"ado-server-2022": {
+   "type": "stdio",
+   "command": "npx",
+   "args": ["-y", "@compassinformatics/ado-server-mcp", "mcp"],
+   "env": {
+      "ADO_SERVER_URL": "https://tfs.example.com/tfs/DefaultCollection/",
+      "ADO_API_VERSION": "7.1",
+      "ADO_PAT": "${env:ADO_PAT}"
+   }
+},
+```
+
+Use the following MCP configuration in VS Code when reading PAT from Credentials Manager:
+
+```
+"ado-server-2022": {
+   "type": "stdio",
+   "command": "npx",
+   "args": ["-y", "@compassinformatics/ado-server-mcp", "mcp"],
+   "env": {
+      "ADO_SERVER_URL": "https://tfs.example.com/tfs/DefaultCollection/",
+      "ADO_API_VERSION": "7.1"
+   }
+},
+```
+
+and set PAT using the following command in a VS Code terminal:
+
+```
+npx -y -p @compassinformatics/ado-server-mcp ado-server-mcp-credential set "https://tfs.example.com/tfs/DefaultCollection"
+```
